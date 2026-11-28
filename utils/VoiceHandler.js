@@ -15,6 +15,7 @@ const pendingRunnerRestarts = new Map();
 const restartBackoff = new Map();
 const pendingJoinWatchdogs = new Map();
 const fluxerVoiceStates = new Map();
+const dynamicFluxerMembers = new Map();
 const fluxerChannelOccupancy = new Map();
 const fluxerOnlySessions = new Map();
 const fluxerOnlyPending = new Map();
@@ -451,7 +452,10 @@ function adjustFluxerOccupancy(instanceId, guildId, channelId, delta) {
     fluxerChannelOccupancy.delete(key);
   }
 }
-function updateFluxerVoiceState(instanceId, guildId, userId, channelId) {
+function updateFluxerVoiceState(instanceId, guildId, userId, channelId, member) {
+  const dynamicKey = getFluxerUserStateKey(instanceId, guildId, userId);
+  if (!channelId) dynamicFluxerMembers.delete(dynamicKey);
+  else if (member) dynamicFluxerMembers.set(dynamicKey, member);
   const userKey = getFluxerUserStateKey(instanceId, guildId, userId);
   const previousChannelId = fluxerVoiceStates.get(userKey);
   if (previousChannelId) {
@@ -798,7 +802,7 @@ export async function setupVoiceHandling(discordClient, extraVoiceClients = []) 
       for (const state of data.voiceStates) {
         if (state.user_id === fluxerClient.user?.id) continue;
         if (state.member?.user?.bot) continue;
-        updateFluxerVoiceState(instanceId, data.guildId, state.user_id, state.channel_id);
+        updateFluxerVoiceState(instanceId, data.guildId, state.user_id, state.channel_id, state.member);
       }
       if (_recoveryArmed) {
         scheduleStartupRecovery(`Fluxer voice sync for guild ${data.guildId} (${instanceId})`);
@@ -807,7 +811,7 @@ export async function setupVoiceHandling(discordClient, extraVoiceClients = []) 
     fluxerClient.on("voiceStateUpdate", async data => {
       if (!data.guild_id) return;
       if (data.user_id !== fluxerClient.user?.id && !data.member?.user?.bot) {
-        updateFluxerVoiceState(instanceId, data.guild_id, data.user_id, data.channel_id);
+        updateFluxerVoiceState(instanceId, data.guild_id, data.user_id, data.channel_id, data.member);
       }
       if (!data.channel_id) return;
       if (data.user_id === fluxerClient.user?.id) return;
@@ -871,6 +875,7 @@ export function startVoiceRecovery() {
   if (_recoveryArmed) return;
   _recoveryArmed = true;
   scheduleStartupRecovery("startup complete");
+  startDynamicVoiceNicknames();
   _reconcileTimer ??= setInterval(() => {
     void recoverActiveVoiceBridges("periodic reconcile");
     void recoverFluxerOnlyBridges("periodic reconcile");
@@ -1100,4 +1105,204 @@ function stopSession(channelId) {
   session.stopping = true;
   killBridge(channelId);
   log("VOICE", `Session stopped for channel ${channelId}`);
+}
+
+
+// Custom feature: dynamic remote participant nicknames.
+const dynamicNicknameTargets = new Map();
+let dynamicNicknameBusy = false;
+
+function formatDynamicNickname(names) {
+  const clean = names
+    .map(n => String(n).replace(/[\r\n\t]+/g, " ").trim())
+    .filter(Boolean)
+    .sort((a, b) => a.localeCompare(b));
+
+  if (!clean.length) return null;
+
+  const full = clean.join(", ");
+  if (full.length <= 32) return full;
+
+  for (let n = clean.length - 1; n >= 1; n--) {
+    const candidate = clean.slice(0, n).join(", ") +
+      " +" + (clean.length - n);
+    if (candidate.length <= 32) return candidate;
+  }
+
+  const suffix = clean.length > 1 ? " +" + (clean.length - 1) : "";
+  let short = "";
+  for (const char of clean[0]) {
+    if ((short + char + "…" + suffix).length > 32) break;
+    short += char;
+  }
+  return short + "…" + suffix;
+}
+
+function dynamicMemberName(member) {
+  return member?.nick ||
+    member?.nickname ||
+    member?.user?.global_name ||
+    member?.user?.globalName ||
+    member?.user?.username ||
+    null;
+}
+
+async function dynamicFluxerNames(target) {
+  const names = [];
+  const client = fluxerClientFor(target.instanceId);
+  if (!client) return names;
+
+  const prefix =
+    `${normalizeInstanceId(target.instanceId)}:${target.fluxerGuildId}:`;
+
+  for (const [key, channelId] of fluxerVoiceStates) {
+    if (!key.startsWith(prefix)) continue;
+    if (channelId !== target.fluxerChannelId) continue;
+
+    const userId = key.slice(prefix.length);
+    if (userId === client.user?.id) continue;
+
+    let member = dynamicFluxerMembers.get(key);
+
+    if (!dynamicMemberName(member)) {
+      try {
+        const guild = await client.guilds.fetch(target.fluxerGuildId);
+        member = guild.members.get(userId) ||
+          await guild.fetchMember(userId);
+
+        if (member) dynamicFluxerMembers.set(key, member);
+      } catch {
+        names.push("Unknown user");
+        continue;
+      }
+    }
+
+    if (member?.user?.bot) continue;
+    names.push(dynamicMemberName(member) || "Unknown user");
+  }
+
+  return names;
+}
+
+function dynamicTarget(platform, client, guildId) {
+  if (!client?.user?.id || !guildId) return null;
+
+  const key = `${platform}:${client.user.id}:${guildId}`;
+
+  if (!dynamicNicknameTargets.has(key)) {
+    dynamicNicknameTargets.set(key, {
+      platform, client, guildId,
+      last: undefined,
+      retryAfter: 0
+    });
+  }
+
+  return key;
+}
+
+async function updateDynamicVoiceNicknames() {
+  if (dynamicNicknameBusy) return;
+  dynamicNicknameBusy = true;
+
+  try {
+    const desired = new Map();
+
+    function add(key, names) {
+      if (!key) return;
+      if (!desired.has(key)) desired.set(key, []);
+      desired.get(key).push(names);
+    }
+
+    for (const [channelId, session] of sessions) {
+      if (session.stopping) continue;
+
+      const guild = _discordClient?.guilds.cache.get(session.guildId);
+      const channel = guild?.channels.cache.get(channelId);
+
+      const discordNames = channel?.members
+        ? [...channel.members.values()]
+            .filter(m => !m.user.bot)
+            .map(m => m.displayName || m.user.username)
+        : [];
+
+      const remoteNames = [];
+
+      for (const target of getSessionTargets(session)) {
+        const client = fluxerClientFor(target.instanceId);
+
+        add(
+          dynamicTarget("fluxer", client, target.fluxerGuildId),
+          discordNames
+        );
+
+        remoteNames.push(...await dynamicFluxerNames(target));
+      }
+
+      add(
+        dynamicTarget("discord", session.voiceClient, session.guildId),
+        remoteNames
+      );
+    }
+
+    for (const [key, entry] of dynamicNicknameTargets) {
+      const groups = desired.get(key) || [];
+
+      // One nickname cannot represent two different channels.
+      const nickname = groups.length === 1
+        ? formatDynamicNickname(groups[0])
+        : null;
+
+      if (entry.last === nickname) continue;
+      if (Date.now() < entry.retryAfter) continue;
+
+      try {
+        if (entry.platform === "discord") {
+          const guild = await entry.client.guilds.fetch(entry.guildId);
+          const me = guild.members.me || await guild.members.fetchMe();
+
+          if (me.nickname !== nickname) {
+            await me.setNickname(nickname);
+          }
+        } else {
+          const guild = await entry.client.guilds.fetch(entry.guildId);
+          const me = guild.members.me;
+
+          if (!me) throw new Error("Bot member unavailable");
+
+          if (me.nick !== nickname) {
+            const updated = await me.edit({ nick: nickname });
+            if (updated && "nick" in updated && updated.nick !== nickname) {
+              throw new Error("Nickname change rejected");
+            }
+          }
+        }
+
+        entry.last = nickname;
+        entry.retryAfter = 0;
+
+        log("VOICE",
+          `[DynamicNick] ${entry.platform}: nickname updated`);
+      } catch {
+        entry.retryAfter = Date.now() + 30_000;
+
+        log("VOICE",
+          `[DynamicNick] ${entry.platform}: nickname update failed; retry in 30s`);
+      }
+    }
+  } finally {
+    dynamicNicknameBusy = false;
+  }
+}
+
+function startDynamicVoiceNicknames() {
+  log("VOICE", "[DynamicNick] Dynamic nicknames enabled");
+
+  const tick = () => {
+    updateDynamicVoiceNicknames().catch(() => {
+      log("VOICE", "[DynamicNick] Reconciliation failed");
+    });
+  };
+
+  setInterval(tick, 5_000).unref();
+  tick();
 }
